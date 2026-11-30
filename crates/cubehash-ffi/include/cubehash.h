@@ -104,7 +104,24 @@ int32_t cubehash_commit_ack(
     size_t ack_len
 );
 
+/* Like cubehash_commit_ack, but also accepts the ACK of a rolled-back send while another send is
+   pending; *out_rolled_back is then 1 and the pending send must be sent again. */
+int32_t cubehash_commit_ack_outcome(
+    CubeSessionHandle *session,
+    const uint8_t *ack_json,
+    size_t ack_len,
+    int32_t *out_rolled_back
+);
+
+/* Keeps the sent packet's transition until an ACK resolves the sequence. */
 int32_t cubehash_rollback_outbound(CubeSessionHandle *session);
+
+/* Last ACK issued by this session, for retransmission when the sender lost it.
+   Returns CUBEHASH_ERR_NO_PENDING_TX if none was issued yet. */
+int32_t cubehash_last_ack(const CubeSessionHandle *session, CubeBuffer *out_ack_json);
+
+/* Forgets rolled-back sends. Only valid if none of their packets can ever reach the peer. */
+int32_t cubehash_discard_unresolved(CubeSessionHandle *session);
 
 int32_t cubehash_hop_epoch(CubeSessionHandle *session, uint64_t *out_epoch);
 

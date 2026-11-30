@@ -209,6 +209,8 @@ fn audit_ack_rollback_and_epochs() {
     let _lost = alice.begin_send_message(&alice_hw, b"dropped").unwrap();
     alice.rollback_outbound().unwrap();
     assert_eq!(alice.sequence(), 0);
+    // This packet never reached the network, so it cannot be delivered late.
+    alice.discard_unresolved();
 
     let e_a = alice.hop_epoch(&alice_hw).unwrap();
     let e_b = bob.hop_epoch(&bob_hw).unwrap();

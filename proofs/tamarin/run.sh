@@ -3,9 +3,11 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 fail=0
-for m in k1:DD k2:DSd; do
-  f=ratchet_${m%%:*}.spthy
-  python3 gen.py "${m##*:}" | diff -q --strip-trailing-cr - "$f" >/dev/null || { echo "STALE $f (re-run gen.py)"; fail=1; }
+for m in epoch_hop: ratchet_k1:DD ratchet_k2:DSd; do
+  f=${m%%:*}.spthy; gen=${m##*:}
+  if [ -n "$gen" ]; then
+    python3 gen.py "$gen" | diff -q --strip-trailing-cr - "$f" >/dev/null || { echo "STALE $f (re-run gen.py)"; fail=1; }
+  fi
   for l in $(grep -oE '^lemma [A-Za-z0-9_]+' "$f" | cut -d' ' -f2); do
     # -N1 keeps memory use and run time repeatable. A goal-ordering heuristic never affects soundness, only whether the search finishes.
     for h in s s C; do

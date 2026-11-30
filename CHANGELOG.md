@@ -2,7 +2,7 @@
 
 All notable releases of the **CubeHash** cryptographic engine are recorded here.
 
-## Unreleased
+## v1.0.3 — Machine-checked proofs and protocol fixes
 
 ### Added
 - Machine-checked proofs in Lean 4, Verus, EasyCrypt, TLA+ and Tamarin ([proofs/](proofs/README.md)), checked in CI.
@@ -14,6 +14,14 @@ All notable releases of the **CubeHash** cryptographic engine are recorded here.
 - `decrypt_zero_oracle`: rejected large payloads no longer reveal by timing whether the AEAD tag was valid.
 - `VoxelCube`: a failed heal leaves the cube unmodified.
 - Release workflow: a missing macOS arm64 runner no longer blocks the Linux and Windows release.
+
+- `CellularMesh`: a lost ACK followed by `rollback_outbound` no longer desynchronises the pair. A rolled-back send keeps its transition until an ACK resolves it, and the receiver can resend `last_ack`.
+- Epoch hop: `hop_epoch_ratchet_rx` authenticates the hop; a forged hop no longer desynchronises the receiver.
+
+### API changes
+- `hop_epoch_ratchet_tx` returns `EpochHop` and `hop_epoch_ratchet_rx` takes `&EpochHop` (also in `DuplexCubeSession`). Both peers must run v1.0.3 for ratcheted hops.
+- After `rollback_outbound`, epoch hops and receiving on the same mesh return `PendingTransactionExists` until the sequence is acknowledged, or `discard_unresolved` is called for a packet that never left.
+- New: `commit_ack_outcome`, `AckOutcome`, `last_ack`, `has_unresolved_rollback`, `discard_unresolved`, and `cubehash_commit_ack_outcome` / `cubehash_last_ack` / `cubehash_discard_unresolved` in the C ABI. `commit_ack` still confirms only the pending send while one is pending; use `commit_ack_outcome` to resolve an earlier one. `rollback_outbound` keeps at most 16 sends.
 
 ### Changed
 - `MeshConfig::validate` rejects configurations with no room for the 8-byte hot-spare tag.

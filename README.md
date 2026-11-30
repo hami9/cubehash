@@ -120,7 +120,7 @@ sequenceDiagram
         Wire->>Alice: Deliver DeliveryAck
         Alice->>Alice: commit_ack: verify ack_mac & advance ratchet + mesh
     else Network Drop / Timeout
-        Alice->>Alice: rollback_outbound: discard PendingTransition cleanly (zero desync)
+        Alice->>Alice: rollback_outbound: retain PendingTransition until an ACK resolves the sequence
     end
 ```
 

@@ -4,9 +4,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use cubehash_core::{
-    build_custody_bundle, primitives::hmac_sha256_parts, AuditorCube, CellularMesh, CombiningFn,
-    CubeHashError, DeliveryAck, HoneyProfile, MainCube, MeshConfig, MotherCube, ReceiveOutcome,
-    TimeAlgorithm, VirtualHardwareEnclave, WirePacket,
+    build_custody_bundle, primitives::hmac_sha256_parts, AckOutcome, AuditorCube, CellularMesh,
+    CombiningFn, CubeHashError, DeliveryAck, HoneyProfile, MainCube, MeshConfig, MotherCube,
+    ReceiveOutcome, TimeAlgorithm, VirtualHardwareEnclave, WirePacket,
 };
 use zeroize::Zeroize;
 
@@ -413,6 +413,85 @@ pub unsafe extern "C" fn cubehash_rollback_outbound(session: *mut CubeSessionHan
             Ok(()) => CUBEHASH_OK,
             Err(e) => map_error(e),
         }
+    })
+}
+
+/// Like `cubehash_commit_ack`, but also accepts the ACK of a rolled-back send while another send is
+/// pending. Sets `*out_rolled_back` to 1 in that case: the pending send is dropped and must be sent
+/// again. Otherwise sets it to 0.
+///
+/// # Safety
+/// `session` must be a live handle, `ack_json` valid for `ack_len` bytes, `out_rolled_back` valid.
+#[no_mangle]
+pub unsafe extern "C" fn cubehash_commit_ack_outcome(
+    session: *mut CubeSessionHandle,
+    ack_json: *const u8,
+    ack_len: usize,
+    out_rolled_back: *mut i32,
+) -> i32 {
+    ffi_guard(|| {
+        if session.is_null() || out_rolled_back.is_null() {
+            return CUBEHASH_ERR_NULL_PTR;
+        }
+        let bytes = match slice_from_raw(ack_json, ack_len) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let ack: DeliveryAck = match serde_json::from_slice(bytes) {
+            Ok(a) => a,
+            Err(_) => return CUBEHASH_ERR_ACK_MISMATCH,
+        };
+        let handle = &mut *session;
+        match handle.mesh.commit_ack_outcome(&handle.hw, &ack) {
+            Ok(outcome) => {
+                *out_rolled_back = i32::from(outcome == AckOutcome::RolledBack);
+                CUBEHASH_OK
+            }
+            Err(e) => map_error(e),
+        }
+    })
+}
+
+/// Writes the last `DeliveryAck` this session issued (JSON) for retransmission after ACK loss.
+///
+/// # Safety
+/// `session` must be a live handle and `out_ack_json` a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cubehash_last_ack(
+    session: *const CubeSessionHandle,
+    out_ack_json: *mut CubeBuffer,
+) -> i32 {
+    ffi_guard(|| {
+        if session.is_null() || out_ack_json.is_null() {
+            return CUBEHASH_ERR_NULL_PTR;
+        }
+        let handle = &*session;
+        match handle.mesh.last_ack() {
+            Some(ack) => match serde_json::to_vec(ack) {
+                Ok(json) => {
+                    *out_ack_json = CubeBuffer::from_vec(json);
+                    CUBEHASH_OK
+                }
+                Err(_) => CUBEHASH_ERR_INTERNAL,
+            },
+            None => CUBEHASH_ERR_NO_PENDING_TX,
+        }
+    })
+}
+
+/// Forgets rolled-back sends. Only valid if none of their packets can ever reach the peer.
+///
+/// # Safety
+/// `session` must be a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn cubehash_discard_unresolved(session: *mut CubeSessionHandle) -> i32 {
+    ffi_guard(|| {
+        if session.is_null() {
+            return CUBEHASH_ERR_NULL_PTR;
+        }
+        let handle = &mut *session;
+        handle.mesh.discard_unresolved();
+        CUBEHASH_OK
     })
 }
 

@@ -1,12 +1,13 @@
 use std::ffi::CStr;
 
 use cubehash_ffi::{
-    cubehash_audit_stats_json, cubehash_buffer_free, cubehash_commit_ack, cubehash_config_compact,
-    cubehash_config_custom, cubehash_config_free, cubehash_config_standard, cubehash_hop_epoch,
-    cubehash_provision_device, cubehash_receive_authenticated, cubehash_receive_zero_oracle,
-    cubehash_rollback_outbound, cubehash_send_message, cubehash_send_raw_core,
-    cubehash_session_free, CubeBuffer, CUBEHASH_ERR_INVALID_CONFIG, CUBEHASH_OK,
-    CUBEHASH_OUTCOME_AUTHENTIC, CUBEHASH_OUTCOME_HONEY,
+    cubehash_audit_stats_json, cubehash_buffer_free, cubehash_commit_ack,
+    cubehash_commit_ack_outcome, cubehash_config_compact, cubehash_config_custom,
+    cubehash_config_free, cubehash_config_standard, cubehash_discard_unresolved,
+    cubehash_hop_epoch, cubehash_last_ack, cubehash_provision_device,
+    cubehash_receive_authenticated, cubehash_receive_zero_oracle, cubehash_rollback_outbound,
+    cubehash_send_message, cubehash_send_raw_core, cubehash_session_free, CubeBuffer,
+    CUBEHASH_ERR_INVALID_CONFIG, CUBEHASH_OK, CUBEHASH_OUTCOME_AUTHENTIC, CUBEHASH_OUTCOME_HONEY,
 };
 
 #[test]
@@ -100,10 +101,25 @@ fn test_ffi_full_lifecycle_and_zero_oracle() {
         assert_eq!(healed, 0);
         let pt_slice = std::slice::from_raw_parts(pt_buf.ptr, pt_buf.len);
         assert_eq!(pt_slice, msg);
+        // The receiver can repeat its ACK verbatim, and it commits even after a rollback.
+        let mut again = CubeBuffer {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+        };
+        assert_eq!(cubehash_last_ack(bob, &mut again), CUBEHASH_OK);
         assert_eq!(
-            cubehash_commit_ack(alice, ack_buf.ptr, ack_buf.len),
+            std::slice::from_raw_parts(again.ptr, again.len),
+            std::slice::from_raw_parts(ack_buf.ptr, ack_buf.len)
+        );
+        assert_eq!(cubehash_rollback_outbound(alice), CUBEHASH_OK);
+        let mut rolled_back = -1i32;
+        assert_eq!(
+            cubehash_commit_ack_outcome(alice, again.ptr, again.len, &mut rolled_back),
             CUBEHASH_OK
         );
+        assert_eq!(rolled_back, 1);
+        cubehash_buffer_free(again);
+        assert_eq!(cubehash_discard_unresolved(alice), CUBEHASH_OK);
         cubehash_buffer_free(msg_pkt);
         cubehash_buffer_free(pt_buf);
         cubehash_buffer_free(ack_buf);

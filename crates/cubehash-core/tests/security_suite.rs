@@ -637,13 +637,9 @@ fn test_dh_ratchet_forward_post_compromise_and_tamper_resistance() {
     alice.commit_ack(&alice_hw, &ack2).unwrap();
 
     // Synchronized DH-ratcheted Epoch Hop rotates both sides forward without breaking sync
-    let (new_ep, epoch_pub) = alice.hop_epoch_ratchet_tx(&alice_hw).unwrap();
-    assert_eq!(new_ep, 1);
-    assert_eq!(
-        bob.hop_epoch_ratchet_rx(&bob_hw, new_ep, epoch_pub)
-            .unwrap(),
-        1
-    );
+    let hop = alice.hop_epoch_ratchet_tx(&alice_hw).unwrap();
+    assert_eq!(hop.epoch, 1);
+    assert_eq!(bob.hop_epoch_ratchet_rx(&bob_hw, &hop).unwrap(), 1);
 
     let mut pkt3 = alice
         .begin_send_message(&alice_hw, b"post-dh-epoch")

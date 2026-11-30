@@ -1,0 +1,73 @@
+theory EpochHop
+begin
+/* hop_epoch_ratchet_tx / hop_epoch_ratchet_rx, two consecutive hops from an arbitrary shared state.
+   rk = root capability, ck = chain key, b = receiver's DH secret. kdf models HMAC-SHA256. */
+builtins: diffie-hellman
+functions: kdf/1
+
+rule Init:
+  [ Fr(~id), Fr(~rk), Fr(~ck), Fr(~b) ]
+--[ Start(~id) ]->
+  [ A0(~id, ~rk, ~ck, 'g'^~b), B0(~id, ~rk, ~ck, ~b), Out(<~id, 'g'^~b>)
+  , !S(~id, 'A', <~rk, ~ck>), !S(~id, 'B', <~rk, ~ck, ~b>) ]
+
+rule Reveal:
+  [ !S(id, l, x) ] --[ Rev(id, l) ]-> [ Out(x) ]
+
+rule A_hop1:
+  let pkB = 'g'^y
+      dh = 'g'^(y*~e)
+      epk = 'g'^~e
+      key = kdf(<'hopkey', rk, ck, dh>)
+      ck2 = kdf(<'dhchain', ck, dh, epk>)
+  in
+  [ A0(id, rk, ck, pkB), Fr(~e) ]
+--[ Hop(id, '1', epk) ]->
+  [ A1(id, rk, ck2, pkB), Out(<'1', epk, kdf(<'hop', key, '1', epk>)>) ]
+
+rule B_hop1:
+  let epk = 'g'^x
+      dh = 'g'^(x*b)
+      key = kdf(<'hopkey', rk, ck, dh>)
+      ck2 = kdf(<'dhchain', ck, dh, epk>)
+  in
+  [ B0(id, rk, ck, b), In(<'1', epk, kdf(<'hop', key, '1', epk>)>) ]
+--[ Accept(id, '1', epk) ]->
+  [ B1(id, rk, ck2, b) ]
+
+rule A_hop2:
+  let pkB = 'g'^y
+      dh = 'g'^(y*~e)
+      epk = 'g'^~e
+      key = kdf(<'hopkey', rk, ck, dh>)
+  in
+  [ A1(id, rk, ck, pkB), Fr(~e) ]
+--[ Hop(id, '2', epk) ]->
+  [ Out(<'2', epk, kdf(<'hop', key, '2', epk>)>) ]
+
+rule B_hop2:
+  let epk = 'g'^x
+      dh = 'g'^(x*b)
+      key = kdf(<'hopkey', rk, ck, dh>)
+  in
+  [ B1(id, rk, ck, b), In(<'2', epk, kdf(<'hop', key, '2', epk>)>) ]
+--[ Accept(id, '2', epk) ]->
+  [ ]
+
+lemma executable: exists-trace
+  "Ex id x #i. Accept(id,'2',x)@i & not(Ex l #r. Rev(id,l)@r)"
+
+/* The receiver only accepts the key its sender announced, for that epoch, after it was announced. */
+lemma AUTH_hop1:
+  "All id x #i. Accept(id,'1',x)@i & not(Ex l #r. Rev(id,l)@r) ==> (Ex #j. Hop(id,'1',x)@j & #j < #i)"
+lemma AUTH_hop2:
+  "All id x #i. Accept(id,'2',x)@i & not(Ex l #r. Rev(id,l)@r) ==> (Ex #j. Hop(id,'2',x)@j & #j < #i)"
+
+/* Each hop is accepted at most once. */
+lemma INJECTIVE_hop:
+  "All id n x y #i #j. Accept(id,n,x)@i & Accept(id,n,y)@j ==> #i = #j"
+
+/* Limit: the MAC is symmetric, so a leaked sender state lets an attacker forge the next hop. */
+lemma LIMIT_leak_allows_forgery: exists-trace
+  "Ex id x #i. Accept(id,'1',x)@i & not(Ex #j. Hop(id,'1',x)@j) & (All l #r. Rev(id,l)@r ==> l = 'A')"
+end

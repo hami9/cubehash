@@ -17,7 +17,12 @@ standard axioms (in particular on `sorryAx` and `Lean.ofReduceBool`). -/
 #print axioms CubeHash.Mesh.reachable_inv
 #print axioms CubeHash.Mesh.genesis_dies
 #print axioms CubeHash.Mesh.sync_preserved
-#print axioms CubeHash.Mesh.lost_ack_desync
+#print axioms CubeHash.Mesh.rolled_back_send_resolves
+#print axioms CubeHash.Mesh.other_attempts_rejected
+#print axioms CubeHash.Mesh.dropping_transition_desyncs
+#print axioms CubeHash.Mesh.hop_preserves_sync
+#print axioms CubeHash.Mesh.hop_accepted
+#print axioms CubeHash.Mesh.forged_hop_rejected
 #print axioms CubeHash.ZeroOracle.reject_no_mutation
 #print axioms CubeHash.ZeroOracle.reject_noninterference
 #print axioms CubeHash.ZeroOracle.mask_one_iff
