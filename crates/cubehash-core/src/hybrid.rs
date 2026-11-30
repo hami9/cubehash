@@ -5,6 +5,8 @@ use sha3::{Sha3_256, Sha3_512};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
+use crate::kernel::{lane_byte, mix4, mix8};
+
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha512 = Hmac<Sha512>;
 
@@ -425,7 +427,7 @@ fn iterate_rounds_512(
 fn combine_lanes_256(b: &[u8; 32], s: &[u8; 32], h: &[u8; 32]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for i in 0..32 {
-        out[i] = b[i] ^ s[i].rotate_left(3) ^ h[i].rotate_right(5);
+        out[i] = lane_byte(b[i], s[i], h[i]);
     }
     // Bijective triangular cross-lane 64-bit mixing preserves U_256 uniformity under any single PRF leg.
     let mut words = [0u64; 4];
@@ -433,11 +435,7 @@ fn combine_lanes_256(b: &[u8; 32], s: &[u8; 32], h: &[u8; 32]) -> [u8; 32] {
         let base = w * 8;
         *word = u64::from_le_bytes(out[base..base + 8].try_into().unwrap());
     }
-    let w0 = words[0] ^ words[1].rotate_left(17);
-    let w1 = words[1] ^ words[2].rotate_left(29);
-    let w2 = words[2] ^ words[3].rotate_left(41);
-    let w3 = words[3] ^ w0.rotate_left(13);
-    let mixed = [w0 ^ w3.rotate_right(7), w1, w2, w3];
+    let mixed = mix4(words);
     for (w, word) in mixed.iter().enumerate() {
         out[w * 8..(w + 1) * 8].copy_from_slice(&word.to_le_bytes());
     }
@@ -447,18 +445,15 @@ fn combine_lanes_256(b: &[u8; 32], s: &[u8; 32], h: &[u8; 32]) -> [u8; 32] {
 fn combine_lanes_512(b: &[u8; 64], s: &[u8; 64], h: &[u8; 64]) -> [u8; 64] {
     let mut out = [0u8; 64];
     for i in 0..64 {
-        out[i] = b[i] ^ s[i].rotate_left(3) ^ h[i].rotate_right(5);
+        out[i] = lane_byte(b[i], s[i], h[i]);
     }
     let mut words = [0u64; 8];
     for (w, word) in words.iter_mut().enumerate() {
         let base = w * 8;
         *word = u64::from_le_bytes(out[base..base + 8].try_into().unwrap());
     }
-    for pass in 0..7usize {
-        words[pass + 1] ^= words[pass].rotate_left(19);
-    }
-    words[0] ^= words[7].rotate_right(11);
-    for (w, word) in words.iter().enumerate() {
+    let mixed = mix8(words);
+    for (w, word) in mixed.iter().enumerate() {
         out[w * 8..(w + 1) * 8].copy_from_slice(&word.to_le_bytes());
     }
     out

@@ -14,6 +14,8 @@ pub const DEFAULT_SUB_MATRIX_BYTES: usize = 125;
 pub const DEFAULT_CORE_BYTES: usize = 32;
 /// Default fingerprint size on the wire in bytes (`128 bits = 16 bytes`).
 pub const FINGERPRINT_BYTES: usize = 16;
+/// Size of the hot-spare divergence tag stored after the two TMR shadows.
+pub const HOT_SPARE_BYTES: usize = 8;
 
 /// Configurable sizing and security parameters for `VoxelCube` and `CellularMesh`.
 ///
@@ -121,6 +123,12 @@ impl MeshConfig {
         if self.sub_matrix_bytes < self.core_bytes * 2 {
             return Err(CubeHashError::InvalidConfig(
                 "sub_matrix_bytes must be at least 2 * core_bytes for TMR shadows",
+            ));
+        }
+        // Without the 8-byte hot-spare tag a wrong majority vote would go undetected.
+        if self.sub_matrix_bytes < self.core_bytes * 2 + HOT_SPARE_BYTES {
+            return Err(CubeHashError::InvalidConfig(
+                "sub_matrix_bytes must leave 8 bytes for the hot-spare tag",
             ));
         }
         if self.weight_min_bytes > self.weight_max_bytes {

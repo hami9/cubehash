@@ -1,0 +1,77 @@
+name: Proofs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lean:
+    name: Lean 4
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install elan
+        run: |
+          curl -fsSL -o /tmp/elan-init.sh https://raw.githubusercontent.com/leanprover/elan/v4.4.0/elan-init.sh
+          echo "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53  /tmp/elan-init.sh" | sha256sum -c
+          sh /tmp/elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: bash proofs/lean/run.sh
+
+  verus:
+    name: Verus (Rust kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Install Verus
+        run: |
+          curl -fsSL -o /tmp/verus.zip https://github.com/verus-lang/verus/releases/download/release/0.2026.11.22.1ce6a59/verus-0.2026.11.22.1ce6a59-x86-linux.zip
+          echo "c955d5958877f4f907cce80aa996d4239a481984829d82e325938c7bf242b0db  /tmp/verus.zip" | sha256sum -c
+          unzip -q /tmp/verus.zip -d "$HOME"
+          echo "VERUS=$HOME/verus-x86-linux/verus" >> "$GITHUB_ENV"
+      - run: bash proofs/verus/run.sh
+      - name: Negative controls
+        run: bash proofs/verus/mutants.sh
+
+  tla:
+    name: TLA+ (TLC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install TLC
+        run: |
+          curl -fsSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" | sha256sum -c
+      - run: TLA_JAR=/tmp/tla2tools.jar bash proofs/tla/run.sh
+
+  tamarin:
+    name: Tamarin
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Tamarin and Maude
+        run: |
+          curl -fsSL -o /tmp/t.tgz https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz
+          curl -fsSL -o /tmp/m.zip https://github.com/maude-lang/Maude/releases/download/Maude3.5.1/Maude-3.5.1-linux-x86_64.zip
+          echo "201be06f469e47cff554df6ca93db8366fc2c69d70c61fcbd1370a1074b469c6  /tmp/t.tgz" | sha256sum -c
+          echo "72ed1ca87e3b3d0dfc6ee1436baf154bf04c45ff97d521bec040c5e8dfc8f92c  /tmp/m.zip" | sha256sum -c
+          mkdir -p "$HOME/p" && tar xzf /tmp/t.tgz -C "$HOME/p" && unzip -q /tmp/m.zip -d "$HOME/p" && chmod +x "$HOME/p/maude"
+          echo "$HOME/p" >> "$GITHUB_PATH"; echo "MAUDE_LIB=$HOME/p" >> "$GITHUB_ENV"
+      - run: bash proofs/tamarin/run.sh
+
+  easycrypt:
+    name: EasyCrypt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash proofs/easycrypt/run.sh
+        env:
+          EC_IMAGE: ghcr.io/easycrypt/ec-test-box@sha256:088c43a76683cdc791a6ddbe4adca259a0caa2e3243d3c664c332d28586c956d

@@ -1,0 +1,6 @@
+name = "cubehash-proofs"
+version = "0.1.0"
+defaultTargets = ["CubeHash"]
+
+[[lean_lib]]
+name = "CubeHash"

@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::config::MeshConfig;
+use crate::config::{MeshConfig, HOT_SPARE_BYTES};
 use crate::error::{CubeHashError, Result};
+use crate::kernel::tmr_vote;
 use crate::primitives::{fill_random, hmac_sha256_parts, random_usize_inclusive, whitened_stream};
 
 /// Result of Bitwise Majority Voting self-healing (`Section 4.3`).
@@ -162,32 +163,22 @@ impl VoxelCube {
             &mut mask_b[..core_len],
         );
 
-        let mut repaired_core_bits = 0usize;
-        let mut repaired_shadow_bits = 0usize;
+        let mut voted = [0u8; 128];
+        tmr_vote(
+            &self.core_pattern,
+            &self.sub_matrix,
+            &mask_a[..core_len],
+            &mask_b[..core_len],
+            &mut voted[..core_len],
+        );
 
-        for i in 0..core_len {
-            let c = self.core_pattern[i];
-            let a = self.sub_matrix[i] ^ mask_a[i];
-            let b = self.sub_matrix[core_len + i] ^ mask_b[i];
-
-            let voted = (c & a) | (c & b) | (a & b);
-            repaired_core_bits += (c ^ voted).count_ones() as usize;
-            repaired_shadow_bits += ((a ^ voted).count_ones() + (b ^ voted).count_ones()) as usize;
-
-            self.core_pattern[i] = voted;
-            self.sub_matrix[i] = voted ^ mask_a[i];
-            self.sub_matrix[core_len + i] = voted ^ mask_b[i];
-        }
-        mask_a[..core_len].zeroize();
-        mask_b[..core_len].zeroize();
-
-        // Verify hot-spare checksum when room exists after the two shadow copies (true for all valid configs).
+        // Verify the hot-spare checksum of the voted core before touching any stored copy, so a
+        // failed heal leaves the cube unmodified.
         let spare_offset = core_len * 2;
-        let spare_len = self.sub_matrix.len() - spare_offset;
         let mut unrecoverable_anomaly = false;
-        if spare_len >= 8 {
-            let expected_tag = compute_hot_spare_tag(&spare_key, &self.core_pattern);
-            let observed = &self.sub_matrix[spare_offset..spare_offset + 8];
+        if self.sub_matrix.len() - spare_offset >= HOT_SPARE_BYTES {
+            let expected_tag = compute_hot_spare_tag(&spare_key, &voted[..core_len]);
+            let observed = &self.sub_matrix[spare_offset..spare_offset + HOT_SPARE_BYTES];
             // Tolerate minor bit flips inside the hot-spare tag itself (Hamming distance <= 2 bits),
             // while flagging catastrophic multi-copy divergence.
             let diff_bits: u32 = expected_tag
@@ -195,10 +186,28 @@ impl VoxelCube {
                 .zip(observed.iter())
                 .map(|(x, y)| (x ^ y).count_ones())
                 .sum();
-            if diff_bits > 2 {
-                unrecoverable_anomaly = true;
+            unrecoverable_anomaly = diff_bits > 2;
+        }
+
+        let mut repaired_core_bits = 0usize;
+        let mut repaired_shadow_bits = 0usize;
+        if !unrecoverable_anomaly {
+            for i in 0..core_len {
+                let v = voted[i];
+                let shadow_a = v ^ mask_a[i];
+                let shadow_b = v ^ mask_b[i];
+                repaired_core_bits += (self.core_pattern[i] ^ v).count_ones() as usize;
+                repaired_shadow_bits += ((self.sub_matrix[i] ^ shadow_a).count_ones()
+                    + (self.sub_matrix[core_len + i] ^ shadow_b).count_ones())
+                    as usize;
+                self.core_pattern[i] = v;
+                self.sub_matrix[i] = shadow_a;
+                self.sub_matrix[core_len + i] = shadow_b;
             }
         }
+        voted.zeroize();
+        mask_a.zeroize();
+        mask_b.zeroize();
         spare_key.zeroize();
 
         if unrecoverable_anomaly {

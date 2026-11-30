@@ -10,8 +10,8 @@ use crate::error::{CubeHashError, Result};
 use crate::honey::{generate_decoy_cubes, DteEngine, HoneyProfile};
 use crate::hybrid::HybridTriMix;
 use crate::primitives::{
-    aead_open, aead_seal, combine_non_linear, constant_time_eq, fill_random, fixed_budget_mix,
-    hkdf_expand_label, hmac_sha256_parts, whitened_stream,
+    aead_open_uniform, aead_seal, combine_non_linear, constant_time_eq, fill_random,
+    fixed_budget_mix, hkdf_expand_label, hmac_sha256_parts, whitened_stream,
 };
 use crate::spiral::{Coord3D, SpiralSpace};
 use crate::voxel::{encode_sub_matrix_with_shadows, generate_variable_weight_seeded, VoxelCube};
@@ -410,6 +410,11 @@ impl CellularMesh {
         packet: &mut WirePacket,
     ) -> Result<(Vec<u8>, DeliveryAck, usize)> {
         let _exec_token = self.clock_guard.authorize_local_execution(hw)?;
+        // Receiving would advance `sequence` under the staged transition and break
+        // `pending.next_sequence == sequence + 1`.
+        if self.pending_outbound.is_some() {
+            return Err(CubeHashError::PendingTransactionExists);
+        }
         if packet.epoch != self.epoch || packet.sequence != self.sequence + 1 {
             return Err(CubeHashError::ReplayDetected);
         }
@@ -497,9 +502,10 @@ impl CellularMesh {
         }
 
         // 3. Unmask core_pattern and recover plaintext according to Dual Mode.
-        let (payload_ok, plaintext) =
+        let (payload_ok, mut plaintext) =
             self.decrypt_payload_uniform(&algo.algo_key, packet, &packet.wire_cube.partial_256b);
         if payload_ok != 1 {
+            plaintext.zeroize();
             ratcheted_root.zeroize();
             dh_out.zeroize();
             return Err(CubeHashError::AuthenticationFailed);
@@ -592,6 +598,7 @@ impl CellularMesh {
         unsealed.zeroize();
 
         let expected_seq = self.sequence.wrapping_add(1);
+        authentic_mask &= u8::from(self.pending_outbound.is_none());
         authentic_mask &= u8::from(packet.epoch == self.epoch)
             & u8::from(packet.sequence == expected_seq)
             & u8::from(packet.wire_cube.partial_256b.len() == self.config.core_bytes)
@@ -662,7 +669,7 @@ impl CellularMesh {
             cube_uid: packet.wire_cube.cube_fingerprint,
             generation: packet.sequence,
             sub_matrix: norm_1000b,
-            core_pattern: norm_256b,
+            core_pattern: norm_256b.clone(),
             weight_layer: Vec::new(),
         };
         let (tmr_ok, healed_bits) = match wire_voxel.heal_bitwise(&wire_tmr_key) {
@@ -714,7 +721,9 @@ impl CellularMesh {
 
         let mut probe = Vec::with_capacity(self.config.core_bytes + FINGERPRINT_BYTES + 8);
         probe.extend_from_slice(&packet.wire_cube.cube_fingerprint);
-        probe.extend_from_slice(&wire_voxel.core_pattern);
+        // Bind the decoy to the wire bytes as received. The *healed* core depends on the secret TMR
+        // masks, and an observable function of it would reveal which bits the vote repaired.
+        probe.extend_from_slice(&norm_256b);
         probe.extend_from_slice(&packet.sequence.to_le_bytes());
         let mut plausible_output =
             DteEngine::synthesize_honey_output(&self.config, honey_profile, &probe, &self.decoys);
@@ -813,6 +822,9 @@ impl CellularMesh {
         epoch_eph_pub: [u8; 32],
     ) -> Result<u64> {
         let _exec_token = self.clock_guard.authorize_local_execution(hw)?;
+        if self.pending_outbound.is_some() {
+            return Err(CubeHashError::PendingTransactionExists);
+        }
         if target_epoch != self.epoch + 1 {
             return Err(CubeHashError::ReplayDetected);
         }
@@ -1199,12 +1211,9 @@ impl CellularMesh {
                         .is_ok(),
                 );
                 let aad = Self::build_aead_aad(fingerprint, sequence, epoch, ratchet_pub);
-                let aead_res = aead_open(&msg_key, &nonce, &aad, ciphertext);
+                let (aead_ok, pt) = aead_open_uniform(&msg_key, &nonce, &aad, ciphertext);
                 msg_key.zeroize();
-                match aead_res {
-                    Ok(pt) => (flag_ok & kdf_ok, pt),
-                    Err(_) => (0u8, Vec::new()),
-                }
+                (flag_ok & kdf_ok & aead_ok, pt)
             }
         };
 

@@ -2,6 +2,11 @@
 
 This document provides **full, independently checkable cryptographic proofs**, explicit game-hopping sequences, constructive reduction simulators $\mathcal{B}_i$, query/runtime accounting, component-by-component security guarantees, and reproducible `--release` empirical benchmarks for the entire **CubeHash** engine (`crates/cubehash-core`, `crates/cubehash-ffi`, `crates/cubehash-cli`).
 
+> **Machine-checked status.** The proofs in this document are pen-and-paper. The parts that are
+> verified by Lean 4, Verus, EasyCrypt, TLA+ and Tamarin, the defects they exposed, and the claims they
+> narrowed are listed in [`proofs/README.md`](../proofs/README.md). Where the two differ, that file
+> is authoritative.
+
 ---
 
 ## 0. Security Model, Adversarial Oracles & Notation
@@ -159,6 +164,13 @@ Y_{\text{rot}, i} = S_{B,i} \oplus (S_{S,i} \lll 3) \oplus (S_{H,i} \ggg 5), \qq
 
 where $\mathcal{B}_j$ runs in time $t_{\mathcal{B}} \le t + O(q \cdot R \cdot |M|_{\max})$ and makes **identical** query count $q$.
 
+> **Scope (corrected).** The bound is mechanised in `proofs/easycrypt/TriMix.ec` for independent uniform
+> leg keys and $R = 1$. Two steps of the pen-and-paper argument below are *not* covered by the PRF
+> assumption: (i) the master step evaluates HMAC keyed with $K$ on a message containing $K$, which needs a
+> key-dependent-message or random-oracle assumption, and it needs HMAC to be sound, so the claim does
+> not survive a broken HMAC; (ii) for $R > 1$ a collision term of about $(R-1)q^2/2^{n+1}$ must be added.
+> Several domains also cost one subkey hybrid each.
+
 *Explicit Reduction Proof:*
 1. **Subkey Independence ($\mathcal{B}_0$):** Under uniform $K$, by the master PRF step, `(K_B, K_S, K_H)` are computationally indistinguishable from three independent random 256-bit keys $(U^{(B)}_{256}, U^{(S)}_{256}, U^{(H)}_{256})$ within $\text{Adv}_{\text{HMAC}}^{\text{prf}}(\mathcal{B}_0, 3)$.
 2. **Reduction Simulator $\mathcal{B}_{j^*}$:** Given oracle access $\mathcal{O}_{j^*}(x)$ (which is either real keyed primitive $F_{j^*}(K_{j^*}, x)$ or a true random function $\mathcal{R}: \{0,1\}^* \to \{0,1\}^n$):
@@ -210,11 +222,13 @@ Every module in `crates/cubehash-core` and `crates/cubehash-ffi` contributes an 
 
 Let `dh_rekey_interval` = $k \ge 1$ (`1` in standard mode, e.g. `64` in high-throughput stream mode).
 
-- **Theorem 5A (Immediate Per-Message Forward Secrecy):** Suppose at sequence $s$, the full live `CellularMesh` state (including `cached_root_cap`, `ratchet.chain_key^(s)`, `local_dh_secret^(s)`, and all $N$ mesh cubes) leaks completely to adversary $\mathcal{A}$. For any earlier message $s' < s$:
+- **Theorem 5A (Per-Message Forward Secrecy after `commit_ack`):** A send that is still pending or was rolled back is not covered (`LIMIT_pending_leak_opens_m1`). Suppose at sequence $s$, the full live `CellularMesh` state (including `cached_root_cap`, `ratchet.chain_key^(s)`, `local_dh_secret^(s)`, and all $N$ mesh cubes) leaks completely to adversary $\mathcal{A}$. For any earlier message $s' < s$:
   - Even if $s'$ used a DH step (`(s'-1) mod k == 0`): Alice immediately zeroized ephemeral `eph_sk^(s')`, and Bob rotated past `local_dh_secret^(s')` via `next_dh_sk.zeroize()`, so recovering $Z_{s'}$ from $(pk_{\text{eph}}^{(s')}, pk_{\text{peer}}^{(s')})$ solves Gap-CDH on Curve25519 ($\mathrm{Adv}^{\mathrm{cdh}}_{\text{X25519}}$).
   - Even on symmetric intermediate frames (`(s'-1) mod k != 0`): at commit, `ratchet.chain_key` immediately updated to `HMAC(chain_key^(s'-1), "sym-chain-advance-v2" || ...)`, overwriting `chain_key^(s'-1)` in place. Inverting one-way HMAC/SHA-256 to recover `chain_key^(s'-1)` from `chain_key^(s')` reduces directly to preimage resistance / PRF one-wayness of `HMAC-SHA256` ($\mathrm{Adv}^{\mathrm{prf}}_{\mathrm{HMAC}} + \mathrm{Adv}^{\mathrm{pre}}_{\mathrm{SHA256}}$).
-- **Theorem 5B (Bounded Post-Compromise Security Within $k$ Messages):** Suppose full session state leaked at sequence $s_0$, and adversary ceases active MITM after sequence $s_0$. As soon as the next DH boundary $s_1 = s_0 + (k - ((s_0 - 1) \bmod k)) \le s_0 + k$ executes with an unintercepted `WirePacket` + `DeliveryAck`:
-  - Alice generates fresh OS-CSPRNG `(eph_sk, eph_pk)` and computes $Z = \text{X25519}(sk_{\text{eph}}, pk_{\text{Bob}})$, while Bob rotates his static keypair to fresh CSPRNG `(next_dh_sk, next_dh_pub)` via `ack`. Because passive eavesdropper $\mathcal{A}$ knows neither Alice's `eph_sk` nor Bob's fresh `next_dh_sk`, Gap-CDH restores full confidentiality of $K_{\text{ratchet}}$ within at most $k$ packets (i.e. $k = 1 \implies$ **single-message PCS**; $k = 64 \implies$ **max 64 frames / 4 MiB window while achieving 550 MB/s**). $\blacksquare$
+- **Theorem 5B (Post-Compromise Security, corrected):** Mechanised in `proofs/tamarin/`. Let the next DH boundary after the leak be $s_1 \le s_0 + k$.
+  - *Sender state leaked:* message $s_1$ is already secret, even against an active attacker, because Alice's `eph_sk` is fresh and Bob's key did not leak (`PCS_sender_m1`).
+  - *Receiver state leaked:* message $s_1$ is **not** secret, because it is encrypted to the leaked `local_dh_secret`; for $k > 1$ the symmetric frames up to the next boundary are readable too (`LIMIT_receiver_leak_opens_*`). Secrecy returns at the **second** DH boundary, provided the first ran without interference, so the exposure window is at most $2k - 1$ messages (`PCS_receiver_*`; mechanised for $k = 1$ and $k = 2$, extrapolated beyond).
+  - *Attacker stays active:* no healing (`LIMIT_active_attacker_persists`). $\blacksquare$
 
 ### 3.4 Theorem 6 — Combinatorial Error-Correction & Hot-Spare Divergence Proof (`VoxelCube`, `voxel.rs`)
 
@@ -239,6 +253,7 @@ w_H\big(e^{(C)}_j, e^{(A)}_j, e^{(B)}_j\big) \le 1 \implies V_j = c^*_j \quad \t
 
 - **3D Coordinate Group Bijection:** Given odd multipliers $a_x, a_y, a_z$ selected via `next_coprime(D)`, each satisfies $\gcd(a_k, D) = 1$, so by Bézout's identity $a_k \in (\mathbb{Z}/D\mathbb{Z})^\times$ possesses a unique Extended-Euclidean inverse $a_k^{-1} \bmod D$. Layer 1 $\mathcal{A}$ is an invertible affine bijection over $(\mathbb{Z}_D)^3$, and Layer 2 $\mathcal{F}$ is a triangular keyed Feistel network strictly upper-triangular in dependencies ($x_2$ depends on $(y_1, z_1)$, $y_2$ on $(x_2, z_1)$, $z_2$ on $(x_2, y_2)$). Their composition $\Phi_e = \mathcal{F} \circ \mathcal{A}$ is strictly in the symmetric group $\mathrm{Sym}((\mathbb{Z}_D)^3)$ (`0` coordinate collisions across all $D^3 = 10^9$ points).
 - **Nibble Group Permutation:** Fisher–Yates over $[0, 2L_{\text{sub}})$ produces a permutation $\sigma_e \in S_{2L_{\text{sub}}}$ applied byte-packed and inverted identically by swapping in exact reverse order (`unpermute_nibbles`).
+- **Not injective on slots:** the bijection is on coordinates; `slot -> spiral_arm_coord(slot)` adds pseudorandom jitter per slot and may collide.
 - **$O(W)$ Search Correctness:** Because `coords` stores $\Phi_e(\text{arm\_coord}_0(slot))$ preserving cyclic slot locality modulo $W$, inspecting $W$ positions from predicted slot succeeds in $\le W$ lookups whenever slot drift is bounded by $W$. $\blacksquare$
 
 ### 3.6 Theorem 8 — Zero-Oracle Non-Malleability, Rollback Invariance & Type-Safe Consumer Boundary (`honey.rs` & `mesh.rs`)
@@ -258,7 +273,7 @@ In `decrypt_zero_oracle`:
 
 ## 4. System-Level Constant-Time Scope & Empirical Timing Measurements (`v1.0.2`)
 
-Using `subtle::ConditionallySelectable` in `fixed_budget_mix` and `subtle::ConstantTimeEq` ensures branchless selection inside primitives, while full system calls (`decrypt_zero_oracle`) traverse heap allocation (`Vec`), Curve25519 scalar multiplication, and CPU caches. Accordingly, `decrypt_zero_oracle` executes hardware unsealing, DH/sym key agreement, TMR healing, MAC check, AEAD verification, transition dry-run, candidate ACK MAC computation, and DTE Honey synthesis **unconditionally on every probe**, audited continuously by Welch's $|t|$-test (`N=200` interleaved `--release` samples on `x86_64-pc-windows-msvc`):
+Using `subtle::ConditionallySelectable` in `fixed_budget_mix` and `subtle::ConstantTimeEq` ensures branchless selection inside primitives, while full system calls (`decrypt_zero_oracle`) traverse heap allocation (`Vec`), Curve25519 scalar multiplication, and CPU caches. Accordingly, `decrypt_zero_oracle` executes hardware unsealing, DH/sym key agreement, TMR healing, MAC check, AEAD verification, transition dry-run, candidate ACK MAC computation, and DTE Honey synthesis **unconditionally on every probe**, audited by Welch's $|t|$-test (`N=200` interleaved `--release` samples on `x86_64-pc-windows-msvc`):
 
 | Probe Path (`decrypt_zero_oracle`, `N=200`) | Median ($\mu\text{s}$) | p95 ($\mu\text{s}$) | Ratio vs Authentic | Welch's $\|t\|$ | Expected Outcome |
 | --- | --- | --- | --- | --- | --- |
@@ -267,6 +282,8 @@ Using `subtle::ConditionallySelectable` in `fixed_budget_mix` and `subtle::Const
 | `WrongHardware` | `182.3` | `269.3` | `0.981x` | `1.38` | `ReceiveOutcome::HoneyDeception` |
 | `BadSequence` | `182.6` | `306.8` | `0.983x` | `0.24` | `ReceiveOutcome::HoneyDeception` |
 | `BadDimension` | `182.7` | `262.3` | `0.983x` | `0.71` | `ReceiveOutcome::HoneyDeception` |
+
+The table uses a short payload. With 64 KiB payloads v1.0.2 leaked which check failed ($t = -105$, 25% faster on a bad AEAD tag); this is fixed by `aead_open_uniform`, and `cargo run --release -p cubehash-core --example zero_oracle_timing` reports $|t| \lesssim 2.5$.
 
 All observed Welch $|t|$-statistics lie within **`0.24..=1.38`** ($< 1.96$ and far below Dudect's $|t| > 4.5$ alert bound), with `median` ratios tightly clustered at **`0.981x–0.983x`** (~1.7x faster overall than `v1.0.1` due to cached root capability, stack TMR masks, and single-pass `fixed_budget_mix`).
 
