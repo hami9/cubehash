@@ -1,0 +1,2 @@
+# Proof scripts run under bash on every platform.
+proofs/** text eol=lf

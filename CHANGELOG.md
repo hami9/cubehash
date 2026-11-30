@@ -2,6 +2,23 @@
 
 All notable releases of the **CubeHash** cryptographic engine are recorded here.
 
+## Unreleased
+
+### Added
+- Machine-checked proofs in Lean 4, Verus, EasyCrypt, TLA+ and Tamarin ([proofs/](proofs/README.md)), checked in CI.
+
+### Fixed
+- `SpiralSpace`: arithmetic overflow for `space_dim` above 3 037 000 500 made the hop non-invertible.
+- `CellularMesh`: receiving a packet or an RX epoch hop while a send is pending now returns `PendingTransactionExists` (honey output in `decrypt_zero_oracle`).
+- `decrypt_zero_oracle`: honey output no longer depends on the secret TMR masks.
+- `decrypt_zero_oracle`: rejected large payloads no longer reveal by timing whether the AEAD tag was valid.
+- `VoxelCube`: a failed heal leaves the cube unmodified.
+- Release workflow: a missing macOS arm64 runner no longer blocks the Linux and Windows release.
+
+### Changed
+- `MeshConfig::validate` rejects configurations with no room for the 8-byte hot-spare tag.
+- `docs/SECURITY_PROOFS.md`: narrowed Theorem 2A and Theorem 5 to what holds.
+
 ## v1.0.2 — Complete `HybridTriMix v2`, Formal Game-Hopping Reductions & High-Throughput Engine (`~550 MB/s`)
 
 ### Highlights

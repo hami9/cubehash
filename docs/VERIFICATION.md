@@ -2,6 +2,8 @@
 
 All checks below were executed cleanly on this repository's pure algorithm workspace (`cubehash-core`, `cubehash-ffi`, `cubehash-cli`). Detailed mathematical proofs and side-channel boundaries live in [docs/SECURITY_PROOFS.md](SECURITY_PROOFS.md).
 
+Machine-checked proofs (Lean 4, Verus, EasyCrypt, TLA+, Tamarin) live in [proofs/](../proofs/README.md).
+
 ---
 
 ## 1. Automated Security Test Suite (`cubehash-core/tests/security_suite.rs` — 19/19 Passing)

@@ -1,7 +1,11 @@
 use blake2::{Blake2b512, Digest as Blake2Digest};
+use chacha20::{
+    cipher::{KeyIvInit, StreamCipher},
+    XChaCha20,
+};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    XChaCha20Poly1305, XNonce,
+    aead::{Aead, AeadInOut, KeyInit, Payload},
+    Tag, XChaCha20Poly1305, XNonce,
 };
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -13,6 +17,9 @@ use subtle::{ConditionallySelectable, ConstantTimeEq};
 use crate::error::{CubeHashError, Result};
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Poly1305 tag length.
+const AEAD_TAG_BYTES: usize = 16;
 
 /// Time/digest algorithm selected by the `AuditorCube` (`Section 3.1` & `4.4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +279,39 @@ pub fn aead_open(
             },
         )
         .map_err(|_| CubeHashError::AuthenticationFailed)
+}
+
+/// Like [`aead_open`], but a rejected ciphertext costs the same stream-cipher pass as an accepted
+/// one. `chacha20poly1305` skips decryption when the tag is wrong, which for a 64 KiB payload is a
+/// 25% timing difference. The substitute pass uses a fixed public key, so no unauthenticated
+/// plaintext is ever produced.
+pub(crate) fn aead_open_uniform(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> (u8, Vec<u8>) {
+    if ciphertext.len() < AEAD_TAG_BYTES {
+        return (0, Vec::new());
+    }
+    let (body, tag) = ciphertext.split_at(ciphertext.len() - AEAD_TAG_BYTES);
+    let mut tag_bytes = [0u8; AEAD_TAG_BYTES];
+    tag_bytes.copy_from_slice(tag);
+    let mut buf = body.to_vec();
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let opened = cipher.decrypt_inout_detached(
+        &XNonce::from(*nonce),
+        aad,
+        (&mut buf[..]).into(),
+        &Tag::from(tag_bytes),
+    );
+    match opened {
+        Ok(()) => (1, buf),
+        Err(_) => {
+            XChaCha20::new(&[0u8; 32].into(), &[0u8; 24].into()).apply_keystream(&mut buf);
+            (0, buf)
+        }
+    }
 }
 
 /// Measures fraction of `1` bits in `bytes` (expected near `0.5` for 50/50 whitened data).
