@@ -79,6 +79,26 @@ pub struct DeliveryAck {
     pub ack_mac: [u8; 32],
 }
 
+/// Authenticated epoch-hop announcement produced by [`CellularMesh::hop_epoch_ratchet_tx`].
+///
+/// Safe to retransmit until the receiver accepts it: a repeat is rejected as a replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochHop {
+    pub epoch: u64,
+    pub eph_pub: [u8; 32],
+    pub hop_mac: [u8; 32],
+}
+
+/// Which send a [`DeliveryAck`] confirmed (see [`CellularMesh::commit_ack_outcome`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckOutcome {
+    /// The send that is currently pending.
+    Current,
+    /// An earlier send that had been rolled back but was delivered after all. The currently pending
+    /// send, if any, can no longer be accepted by the peer and must be sent again.
+    RolledBack,
+}
+
 /// Outcome of zero-oracle inspection (`decrypt_zero_oracle`), never leaking cryptographic errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiveOutcome {
@@ -141,6 +161,10 @@ pub struct CellularMesh {
     epoch: u64,
     sequence: u64,
     pending_outbound: Option<PendingTransition>,
+    /// Rolled-back sends for the current sequence that the peer may still have accepted.
+    rolled_back: Vec<PendingTransition>,
+    /// Last ACK this mesh issued, kept for retransmission. Public data only.
+    last_ack: Option<DeliveryAck>,
 }
 
 impl Drop for CellularMesh {
@@ -151,6 +175,9 @@ impl Drop for CellularMesh {
 }
 
 impl CellularMesh {
+    /// Upper bound on rolled-back sends retained until one ACK resolves them.
+    pub const MAX_UNRESOLVED_ROLLBACKS: usize = 16;
+
     /// Provisions a single peer's hardware-bound `CellularMesh` from shared custody & genesis seed.
     ///
     /// Two peers calling `provision_device` with identical `config`, `custody`, and `shared_mesh_seed`,
@@ -230,6 +257,9 @@ impl CellularMesh {
             epoch: 0,
             sequence: 0,
             pending_outbound: None,
+            // Full capacity up front: growing would leave unzeroized copies behind.
+            rolled_back: Vec::with_capacity(Self::MAX_UNRESOLVED_ROLLBACKS),
+            last_ack: None,
         })
     }
 
@@ -344,30 +374,57 @@ impl CellularMesh {
 
     /// Commits the staged cellular mutation (`25 select / 20 consume / 1 kill + 1 birth`) and
     /// advances the X25519 DH Ratchet upon receiving a valid [`DeliveryAck`] (`Section 5`).
+    ///
+    /// Never confirms an earlier send while a different one is pending: that returns `AckMismatch`,
+    /// so `Ok` cannot be mistaken for delivery of the pending message. Use
+    /// [`Self::commit_ack_outcome`] to resolve a rolled-back send in that situation.
     pub fn commit_ack(&mut self, hw: &dyn HardwareProvider, ack: &DeliveryAck) -> Result<()> {
-        let _exec_token = self.clock_guard.authorize_local_execution(hw)?;
-        let pending = self
-            .pending_outbound
-            .as_ref()
-            .ok_or(CubeHashError::NoPendingTransaction)?;
+        self.commit_ack_inner(hw, ack, false).map(|_| ())
+    }
 
-        let expected_ack_mac = Self::compute_ack_mac(
-            &pending.ack_mac_key,
-            &ack.cube_fingerprint,
-            ack.sequence,
-            &ack.next_ratchet_pub,
-        );
-        if !constant_time_eq(&pending.cube_fingerprint, &ack.cube_fingerprint)
-            || pending.next_sequence != ack.sequence
-            || pending.next_sequence != ack.new_generation
-            || constant_time_eq(&ack.next_ratchet_pub, &[0u8; 32])
-            || !constant_time_eq(&expected_ack_mac, &ack.ack_mac)
-        {
-            return Err(CubeHashError::AckMismatch);
+    /// Commits the send that `ack` confirms and reports which one it was.
+    ///
+    /// The ACK may belong to the pending send or to any rolled-back send of the same sequence: the
+    /// peer accepts at most one of them, so whichever it accepted is the one to commit. On
+    /// [`AckOutcome::RolledBack`] a pending send is dropped and must be sent again.
+    pub fn commit_ack_outcome(
+        &mut self,
+        hw: &dyn HardwareProvider,
+        ack: &DeliveryAck,
+    ) -> Result<AckOutcome> {
+        self.commit_ack_inner(hw, ack, true)
+    }
+
+    fn commit_ack_inner(
+        &mut self,
+        hw: &dyn HardwareProvider,
+        ack: &DeliveryAck,
+        supersede_pending: bool,
+    ) -> Result<AckOutcome> {
+        let _exec_token = self.clock_guard.authorize_local_execution(hw)?;
+        if !self.has_staged_send() {
+            return Err(CubeHashError::NoPendingTransaction);
         }
 
+        // Cloned rather than moved out: the originals are zeroized in place below.
+        let matching = |p: &&PendingTransition| Self::ack_matches(p, ack);
+        let current = self.pending_outbound.as_ref().filter(matching).cloned();
+        let (mut committed, outcome) = if let Some(p) = current {
+            (p, AckOutcome::Current)
+        } else {
+            if self.pending_outbound.is_some() && !supersede_pending {
+                return Err(CubeHashError::AckMismatch);
+            }
+            match self.rolled_back.iter().find(matching).cloned() {
+                Some(p) => (p, AckOutcome::RolledBack),
+                None => return Err(CubeHashError::AckMismatch),
+            }
+        };
+        // Every other attempt for this sequence is dead at the peer; drop (and zeroize) its keys.
+        self.pending_outbound = None;
+        self.rolled_back.clear();
+
         let next_peer_pub = ack.next_ratchet_pub;
-        let mut committed = self.pending_outbound.take().unwrap();
         let next_chain_key = if committed.dh_step {
             Self::advance_ratchet_chain_key(
                 &self.ratchet.chain_key,
@@ -388,17 +445,64 @@ impl CellularMesh {
         if was_dh {
             self.ratchet.peer_dh_pub = next_peer_pub;
         }
+        Ok(outcome)
+    }
+
+    fn ack_matches(pending: &PendingTransition, ack: &DeliveryAck) -> bool {
+        let expected_ack_mac = Self::compute_ack_mac(
+            &pending.ack_mac_key,
+            &ack.cube_fingerprint,
+            ack.sequence,
+            &ack.next_ratchet_pub,
+        );
+        constant_time_eq(&pending.cube_fingerprint, &ack.cube_fingerprint)
+            && pending.next_sequence == ack.sequence
+            && pending.next_sequence == ack.new_generation
+            && !constant_time_eq(&ack.next_ratchet_pub, &[0u8; 32])
+            && constant_time_eq(&expected_ack_mac, &ack.ack_mac)
+    }
+
+    /// Rolls back an unacknowledged outbound transaction (e.g., network drop / timeout) so the
+    /// message can be sent again (`Section 5`).
+    ///
+    /// The packet may still reach the peer, so its transition is retained until an ACK resolves this
+    /// sequence (see [`Self::commit_ack_outcome`]). If the peer reports `ReplayDetected`, it should
+    /// resend [`Self::last_ack`]. Fails without changing anything once
+    /// [`Self::MAX_UNRESOLVED_ROLLBACKS`] sends are retained.
+    pub fn rollback_outbound(&mut self) -> Result<()> {
+        let pending = self
+            .pending_outbound
+            .as_ref()
+            .ok_or(CubeHashError::NoPendingTransaction)?;
+        if self.rolled_back.len() >= Self::MAX_UNRESOLVED_ROLLBACKS {
+            return Err(CubeHashError::PendingTransactionExists);
+        }
+        self.rolled_back.push(pending.clone());
+        self.pending_outbound = None;
         Ok(())
     }
 
-    /// Cleanly rolls back an unacknowledged outbound transaction (e.g., network drop / timeout),
-    /// restoring the exact prior mesh generation without desync (`Section 5`).
-    pub fn rollback_outbound(&mut self) -> Result<()> {
-        if self.pending_outbound.is_none() {
-            return Err(CubeHashError::NoPendingTransaction);
-        }
-        self.pending_outbound = None;
-        Ok(())
+    /// Forgets all rolled-back sends.
+    ///
+    /// Only call this when none of their packets can ever reach the peer (for example, they were
+    /// never handed to the network). Otherwise a late delivery desynchronises the pair.
+    pub fn discard_unresolved(&mut self) {
+        self.rolled_back.clear();
+    }
+
+    /// True while a rolled-back send may still have been accepted by the peer. Epoch hops and
+    /// receiving on this mesh are refused in that state.
+    pub fn has_unresolved_rollback(&self) -> bool {
+        !self.rolled_back.is_empty()
+    }
+
+    /// The last ACK this mesh issued, for retransmission when the sender did not get it.
+    pub fn last_ack(&self) -> Option<&DeliveryAck> {
+        self.last_ack.as_ref()
+    }
+
+    fn has_staged_send(&self) -> bool {
+        self.pending_outbound.is_some() || !self.rolled_back.is_empty()
     }
 
     /// Authenticated receive path: verifies hardware lock, heals bit-rot in the wire cube via TMR
@@ -410,9 +514,9 @@ impl CellularMesh {
         packet: &mut WirePacket,
     ) -> Result<(Vec<u8>, DeliveryAck, usize)> {
         let _exec_token = self.clock_guard.authorize_local_execution(hw)?;
-        // Receiving would advance `sequence` under the staged transition and break
+        // Receiving would advance `sequence` under the staged transitions and break
         // `pending.next_sequence == sequence + 1`.
-        if self.pending_outbound.is_some() {
+        if self.has_staged_send() {
             return Err(CubeHashError::PendingTransactionExists);
         }
         if packet.epoch != self.epoch || packet.sequence != self.sequence + 1 {
@@ -548,6 +652,7 @@ impl CellularMesh {
             packet.ratchet_pub,
             &dh_out,
         );
+        self.last_ack = Some(ack.clone());
         next_dh_sk.zeroize();
         ratcheted_root.zeroize();
         dh_out.zeroize();
@@ -598,7 +703,7 @@ impl CellularMesh {
         unsealed.zeroize();
 
         let expected_seq = self.sequence.wrapping_add(1);
-        authentic_mask &= u8::from(self.pending_outbound.is_none());
+        authentic_mask &= u8::from(!self.has_staged_send());
         authentic_mask &= u8::from(packet.epoch == self.epoch)
             & u8::from(packet.sequence == expected_seq)
             & u8::from(packet.wire_cube.partial_256b.len() == self.config.core_bytes)
@@ -759,6 +864,7 @@ impl CellularMesh {
                     packet.ratchet_pub,
                     &dh_out,
                 );
+                self.last_ack = Some(ack.clone());
                 plausible_output.zeroize();
                 ReceiveOutcome::Authentic {
                     plaintext,
@@ -791,49 +897,80 @@ impl CellularMesh {
     /// to a brand-new bijective permutation so historical snapshots cannot be correlated.
     pub fn hop_epoch(&mut self, hw: &dyn HardwareProvider) -> Result<u64> {
         let _exec_token = self.clock_guard.authorize_local_execution(hw)?;
-        if self.pending_outbound.is_some() {
+        if self.has_staged_send() {
             return Err(CubeHashError::PendingTransactionExists);
         }
         self.apply_epoch_hop_internal()
     }
 
     /// Executes Bijective Epoch Hopping on a TX mesh AND steps the X25519 DH Ratchet forward,
-    /// returning `(new_epoch, epoch_eph_pub)` for authenticated delivery to the receiver.
-    pub fn hop_epoch_ratchet_tx(&mut self, hw: &dyn HardwareProvider) -> Result<(u64, [u8; 32])> {
+    /// returning the authenticated announcement to deliver to the receiver.
+    pub fn hop_epoch_ratchet_tx(&mut self, hw: &dyn HardwareProvider) -> Result<EpochHop> {
         let _exec_token = self.clock_guard.authorize_local_execution(hw)?;
-        if self.pending_outbound.is_some() {
+        if self.has_staged_send() {
             return Err(CubeHashError::PendingTransactionExists);
         }
         let (mut eph_sk, eph_pub) = Self::generate_dh_keypair()?;
-        let mut dh_out = Self::dh_exchange(&eph_sk, &self.ratchet.peer_dh_pub)?;
+        let dh_res = Self::dh_exchange(&eph_sk, &self.ratchet.peer_dh_pub);
         eph_sk.zeroize();
-        let new_epoch = self.apply_epoch_hop_internal()?;
+        let mut dh_out = dh_res?;
+        let hop_mac = self.compute_hop_mac(&dh_out, self.epoch + 1, &eph_pub);
+        let epoch = self.apply_epoch_hop_internal()?;
         self.ratchet.chain_key =
             Self::advance_ratchet_chain_key(&self.ratchet.chain_key, &dh_out, &eph_pub);
         dh_out.zeroize();
-        Ok((new_epoch, eph_pub))
+        Ok(EpochHop {
+            epoch,
+            eph_pub,
+            hop_mac,
+        })
     }
 
-    /// Advances an RX mesh to `target_epoch` and folds the sender's `epoch_eph_pub` into its DH ratchet.
+    /// Verifies a sender's [`EpochHop`], advances an RX mesh to its epoch and folds its ephemeral
+    /// key into the DH ratchet. No mesh state changes unless the hop is authentic.
     pub fn hop_epoch_ratchet_rx(
         &mut self,
         hw: &dyn HardwareProvider,
-        target_epoch: u64,
-        epoch_eph_pub: [u8; 32],
+        hop: &EpochHop,
     ) -> Result<u64> {
         let _exec_token = self.clock_guard.authorize_local_execution(hw)?;
-        if self.pending_outbound.is_some() {
+        if self.has_staged_send() {
             return Err(CubeHashError::PendingTransactionExists);
         }
-        if target_epoch != self.epoch + 1 {
+        if self.epoch.checked_add(1) != Some(hop.epoch) {
             return Err(CubeHashError::ReplayDetected);
         }
-        let mut dh_out = Self::dh_exchange(&self.ratchet.local_dh_secret, &epoch_eph_pub)?;
+        let mut dh_out = Self::dh_exchange(&self.ratchet.local_dh_secret, &hop.eph_pub)?;
+        let expected = self.compute_hop_mac(&dh_out, hop.epoch, &hop.eph_pub);
+        if !constant_time_eq(&expected, &hop.hop_mac) {
+            dh_out.zeroize();
+            return Err(CubeHashError::AuthenticationFailed);
+        }
         let new_epoch = self.apply_epoch_hop_internal()?;
         self.ratchet.chain_key =
-            Self::advance_ratchet_chain_key(&self.ratchet.chain_key, &dh_out, &epoch_eph_pub);
+            Self::advance_ratchet_chain_key(&self.ratchet.chain_key, &dh_out, &hop.eph_pub);
         dh_out.zeroize();
         Ok(new_epoch)
+    }
+
+    /// MAC of an epoch hop, keyed by the root capability, the pre-hop chain key and the hop's DH
+    /// output, and bound to the sequence so both sides must be at the same message.
+    fn compute_hop_mac(&self, dh_out: &[u8; 32], epoch: u64, eph_pub: &[u8; 32]) -> [u8; 32] {
+        let mut key = hmac_sha256_parts(
+            &self.cached_root_cap,
+            &[b"epoch-hop-mac-key-v1", &self.ratchet.chain_key, dh_out],
+        );
+        let mac = hmac_sha256_parts(
+            &key,
+            &[
+                b"epoch-hop-v1",
+                &epoch.to_le_bytes(),
+                &self.sequence.to_le_bytes(),
+                eph_pub,
+            ],
+        );
+        key.zeroize();
+        mac
     }
 
     fn apply_epoch_hop_internal(&mut self) -> Result<u64> {
@@ -1726,20 +1863,32 @@ impl DuplexCubeSession {
         self.rx.decrypt_zero_oracle(hw, packet, honey_profile)
     }
 
+    /// [`CellularMesh::commit_ack_outcome`] on the TX mesh.
+    pub fn commit_ack_outcome(
+        &mut self,
+        hw: &dyn HardwareProvider,
+        ack: &DeliveryAck,
+    ) -> Result<AckOutcome> {
+        self.tx.commit_ack_outcome(hw, ack)
+    }
+
+    /// The last ACK issued by the RX mesh, for retransmission.
+    pub fn last_ack(&self) -> Option<&DeliveryAck> {
+        self.rx.last_ack()
+    }
+
     /// Executes epoch hop + TX DH ratchet advancement.
-    pub fn hop_epoch_tx_ratchet(&mut self, hw: &dyn HardwareProvider) -> Result<(u64, [u8; 32])> {
+    pub fn hop_epoch_tx_ratchet(&mut self, hw: &dyn HardwareProvider) -> Result<EpochHop> {
         self.tx.hop_epoch_ratchet_tx(hw)
     }
 
-    /// Synchronizes RX epoch hop + folds sender's epoch DH ratchet key.
+    /// Verifies and applies the sender's epoch hop on the RX mesh.
     pub fn hop_epoch_rx_ratchet(
         &mut self,
         hw: &dyn HardwareProvider,
-        target_epoch: u64,
-        epoch_eph_pub: [u8; 32],
+        hop: &EpochHop,
     ) -> Result<u64> {
-        self.rx
-            .hop_epoch_ratchet_rx(hw, target_epoch, epoch_eph_pub)
+        self.rx.hop_epoch_ratchet_rx(hw, hop)
     }
 }
 

@@ -2,8 +2,8 @@
 //! Each test names the proof obligation that failed against the original code.
 
 use cubehash_core::{
-    CellularMesh, CombiningFn, Coord3D, CubeHashError, HardwareProvider, HoneyProfile, MeshConfig,
-    PayloadMode, ReceiveOutcome, SpiralSpace, ThreeCubeCustody, TimeAlgorithm,
+    AckOutcome, CellularMesh, CombiningFn, Coord3D, CubeHashError, HardwareProvider, HoneyProfile,
+    MeshConfig, PayloadMode, ReceiveOutcome, SpiralSpace, ThreeCubeCustody, TimeAlgorithm,
     VirtualHardwareEnclave, VoxelCube, WirePacket,
 };
 
@@ -112,10 +112,10 @@ fn receive_with_pending_outbound_is_refused() {
 #[test]
 fn rx_epoch_hop_with_pending_outbound_is_refused() {
     let (mut a, mut b, ahw, bhw) = pair();
-    let (epoch, eph) = b.hop_epoch_ratchet_tx(&bhw).unwrap();
+    let hop = b.hop_epoch_ratchet_tx(&bhw).unwrap();
     let _p = a.begin_send_message(&ahw, b"x").unwrap();
     assert_eq!(
-        a.hop_epoch_ratchet_rx(&ahw, epoch, eph),
+        a.hop_epoch_ratchet_rx(&ahw, &hop),
         Err(CubeHashError::PendingTransactionExists)
     );
 }
@@ -162,19 +162,113 @@ fn honey_output_is_not_a_tmr_oracle() {
     ));
 }
 
-/// Documented limitation (TLA+ `LostAck` counterexample): rolling back after the peer already
-/// accepted desynchronises the pair. Kept as a test so the limitation cannot change silently.
+/// Lost ACK: a rolled-back send that was delivered after all is resolved by the receiver's
+/// retained ACK, and the pair stays synchronised.
 #[test]
-fn known_limitation_rollback_after_lost_ack_desynchronises() {
+fn lost_ack_then_rollback_recovers() {
     let (mut a, mut b, ahw, bhw) = pair();
-    let mut p = a.begin_send_message(&ahw, b"delivered").unwrap();
-    let (_, _lost_ack, _) = b.receive_authenticated(&bhw, &mut p).unwrap();
-    a.rollback_outbound().unwrap();
+    let mut p1 = a.begin_send_message(&ahw, b"delivered").unwrap();
+    let (_, ack1, _) = b.receive_authenticated(&bhw, &mut p1).unwrap();
+    a.rollback_outbound().unwrap(); // the ACK was lost
     let mut p2 = a.begin_send_message(&ahw, b"retry").unwrap();
     assert_eq!(
         b.receive_authenticated(&bhw, &mut p2),
         Err(CubeHashError::ReplayDetected)
     );
+    let again = b.last_ack().expect("receiver retains its last ACK").clone();
+    assert_eq!(again, ack1);
+    // `commit_ack` must not report success for a message other than the pending one.
+    assert_eq!(a.commit_ack(&ahw, &again), Err(CubeHashError::AckMismatch));
+    assert!(a.has_pending_outbound() && a.has_unresolved_rollback());
+    assert_eq!(
+        a.commit_ack_outcome(&ahw, &again),
+        Ok(AckOutcome::RolledBack)
+    );
+    assert!(!a.has_pending_outbound() && !a.has_unresolved_rollback());
+    assert_eq!(a.sequence(), b.sequence());
+    let mut p3 = a.begin_send_message(&ahw, b"retry").unwrap();
+    let (pt, ack3, _) = b.receive_authenticated(&bhw, &mut p3).unwrap();
+    assert_eq!(pt, b"retry");
+    assert_eq!(a.commit_ack_outcome(&ahw, &ack3), Ok(AckOutcome::Current));
+}
+
+/// Same for several rollbacks and a packet that an attacker delivers late.
+#[test]
+fn late_delivery_of_any_rolled_back_packet_recovers() {
+    for k in [1u64, 4] {
+        let (mut a, mut b, ahw, bhw) = pair();
+        a.set_dh_rekey_interval(k);
+        b.set_dh_rekey_interval(k);
+        for round in 0..6usize {
+            let mut sent = Vec::new();
+            for i in 0..5u8 {
+                sent.push(a.begin_send_message(&ahw, &[i]).unwrap());
+                a.rollback_outbound().unwrap();
+            }
+            let pick = round % 5;
+            let (pt, ack, _) = b.receive_authenticated(&bhw, &mut sent[pick]).unwrap();
+            assert_eq!(pt, [pick as u8]);
+            // All other attempts are dead at the receiver.
+            for (i, p) in sent.iter_mut().enumerate() {
+                if i != pick {
+                    assert!(b.receive_authenticated(&bhw, p).is_err());
+                }
+            }
+            a.commit_ack(&ahw, &ack).unwrap();
+            assert!(!a.has_unresolved_rollback());
+            assert_eq!(a.sequence(), b.sequence());
+        }
+    }
+}
+
+/// A forged or foreign ACK resolves nothing.
+#[test]
+fn rolled_back_send_rejects_bad_ack() {
+    let (mut a, mut b, ahw, bhw) = pair();
+    let mut p = a.begin_send_message(&ahw, b"x").unwrap();
+    let (_, ack, _) = b.receive_authenticated(&bhw, &mut p).unwrap();
+    a.rollback_outbound().unwrap();
+    let mut bad = ack.clone();
+    bad.next_ratchet_pub[0] ^= 1;
+    assert_eq!(a.commit_ack(&ahw, &bad), Err(CubeHashError::AckMismatch));
+    assert!(a.has_unresolved_rollback());
+    a.commit_ack(&ahw, &ack).unwrap();
+}
+
+/// While a rolled-back send is unresolved the mesh must not move to a state the transition was
+/// not built on; `discard_unresolved` is the explicit way out for packets that never left.
+#[test]
+fn unresolved_rollback_blocks_hop_and_receive() {
+    let (mut a, mut b, ahw, bhw) = pair();
+    let mut from_b = b.begin_send_message(&bhw, b"b").unwrap();
+    a.begin_send_message(&ahw, b"a").unwrap();
+    a.rollback_outbound().unwrap();
+    let blocked = Err(CubeHashError::PendingTransactionExists);
+    assert_eq!(a.hop_epoch(&ahw), blocked);
+    assert!(a.hop_epoch_ratchet_tx(&ahw).is_err());
+    assert!(a.receive_authenticated(&ahw, &mut from_b).is_err());
+    assert!(matches!(
+        a.decrypt_zero_oracle(&ahw, &from_b, HoneyProfile::ChatPlaintext),
+        ReceiveOutcome::HoneyDeception { .. }
+    ));
+    a.discard_unresolved();
+    assert_eq!(a.hop_epoch(&ahw), Ok(1));
+}
+
+/// The number of retained transitions is bounded; the oldest is never dropped silently.
+#[test]
+fn rollback_is_bounded() {
+    let (mut a, _b, ahw, _bhw) = pair();
+    for _ in 0..CellularMesh::MAX_UNRESOLVED_ROLLBACKS {
+        a.begin_send_message(&ahw, b"x").unwrap();
+        a.rollback_outbound().unwrap();
+    }
+    a.begin_send_message(&ahw, b"x").unwrap();
+    assert_eq!(
+        a.rollback_outbound(),
+        Err(CubeHashError::PendingTransactionExists)
+    );
+    assert!(a.has_pending_outbound());
 }
 
 /// Documented limitation: one `CellularMesh` is one-directional after its first DH step.
@@ -189,13 +283,57 @@ fn known_limitation_single_mesh_cannot_reverse_direction() {
     assert!(a.receive_authenticated(&ahw, &mut r).is_err());
 }
 
-/// Documented limitation: the epoch hop key is not authenticated by the mesh itself, so it must
-/// arrive over an authenticated channel.
+/// The epoch hop is authenticated: forged, altered or replayed hops change nothing.
 #[test]
-fn known_limitation_rx_epoch_hop_key_is_unauthenticated() {
+fn epoch_hop_is_authenticated() {
     let (mut a, mut b, ahw, bhw) = pair();
-    assert_eq!(b.hop_epoch_ratchet_rx(&bhw, 1, [9u8; 32]), Ok(1));
-    a.hop_epoch_ratchet_tx(&ahw).unwrap();
-    let mut p = a.begin_send_message(&ahw, b"x").unwrap();
-    assert!(b.receive_authenticated(&bhw, &mut p).is_err());
+    let good = a.hop_epoch_ratchet_tx(&ahw).unwrap();
+    assert_eq!(good.epoch, 1);
+
+    let mut forged = Vec::new();
+    for field in 0..4 {
+        let mut h = good.clone();
+        match field {
+            0 => h.eph_pub = [9u8; 32],
+            1 => h.eph_pub[0] ^= 1,
+            2 => h.hop_mac[31] ^= 1,
+            _ => h.eph_pub = [0u8; 32],
+        }
+        forged.push(h);
+    }
+    for h in &forged {
+        assert_eq!(
+            b.hop_epoch_ratchet_rx(&bhw, h),
+            Err(CubeHashError::AuthenticationFailed)
+        );
+        assert_eq!(b.epoch(), 0);
+    }
+    let mut wrong_epoch = good.clone();
+    wrong_epoch.epoch = 2;
+    assert_eq!(
+        b.hop_epoch_ratchet_rx(&bhw, &wrong_epoch),
+        Err(CubeHashError::ReplayDetected)
+    );
+
+    assert_eq!(b.hop_epoch_ratchet_rx(&bhw, &good), Ok(1));
+    assert_eq!(
+        b.hop_epoch_ratchet_rx(&bhw, &good),
+        Err(CubeHashError::ReplayDetected)
+    );
+    let mut p = a.begin_send_message(&ahw, b"after hop").unwrap();
+    let (pt, ack, _) = b.receive_authenticated(&bhw, &mut p).unwrap();
+    assert_eq!(pt, b"after hop");
+    a.commit_ack(&ahw, &ack).unwrap();
+}
+
+/// A hop from a peer with different keys is rejected.
+#[test]
+fn epoch_hop_from_another_session_is_rejected() {
+    let (mut a, _b, ahw, _bhw) = pair();
+    let (_a2, mut b2, _ahw2, bhw2) = pair();
+    let hop = a.hop_epoch_ratchet_tx(&ahw).unwrap();
+    assert_eq!(
+        b2.hop_epoch_ratchet_rx(&bhw2, &hop),
+        Err(CubeHashError::AuthenticationFailed)
+    );
 }

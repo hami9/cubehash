@@ -70,7 +70,7 @@ flowchart TD
     VER -->|No| HONEY["Zero state mutation + Emit DTE Honey output (zero error oracle)"]
     COMMIT_RX --> ACK["Deliver DeliveryAck"]
     ACK -->|"commit_ack valid"| COMMIT_TX["Apply PendingTransition + Advance TX Chain Key & Peer DH Pub"]
-    NET -.->|"Packet Lost / Timeout"| RB["rollback_outbound: Discard PendingTransition cleanly"]
+    NET -.->|"Packet Lost / Timeout"| RB["rollback_outbound: Retain PendingTransition until an ACK resolves the sequence"]
 ```
 
 ### 3.1 Dual Payload Modes (`PayloadMode`)
@@ -93,5 +93,5 @@ If a legitimate host hardware enclave is replaced, possessing all three custody 
 `crates/cubehash-ffi/include/cubehash.h` exposes the core state machine cleanly for C/C++, Python, Go, or embedded callers:
 - Configuration constructors: `cubehash_config_standard`, `cubehash_config_compact`, `cubehash_config_custom`, `cubehash_config_free`.
 - Session provisioning: `cubehash_provision_device` (binds OS/enclave `hw_id_16` + `hw_key_32` and optional custom seed).
-- Messaging & rollback: `cubehash_send_raw_core`, `cubehash_send_message`, `cubehash_receive_authenticated`, `cubehash_receive_zero_oracle`, `cubehash_commit_ack`, `cubehash_rollback_outbound`.
+- Messaging & rollback: `cubehash_send_raw_core`, `cubehash_send_message`, `cubehash_receive_authenticated`, `cubehash_receive_zero_oracle`, `cubehash_commit_ack`, `cubehash_commit_ack_outcome`, `cubehash_last_ack`, `cubehash_discard_unresolved`, `cubehash_rollback_outbound`.
 - Lifecycle & diagnostics: `cubehash_hop_epoch`, `cubehash_audit_stats_json`, `cubehash_buffer_free`, `cubehash_session_free`.
