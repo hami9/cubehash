@@ -79,7 +79,8 @@ These need a protocol change. Each has a formal counterexample or a test.
 - **Tamarin scope.** Two messages for `k = 1` and three for `k = 2` (the third is sent, not delivered),
   starting from an arbitrary fresh shared state. Longer runs and `k > 2` are not mechanised; the
   `2k - 1` window in `docs/SECURITY_PROOFS.md` is extrapolated from these. Epoch hops are not modelled.
-- **TLC scope.** Exhaustive within the bounds in each `.cfg`. The Lean invariant is unbounded.
+- **TLC scope.** Exhaustive within the bounds in each `.cfg`. Each `Bug*`/`Limit*` run differs from its
+  `Safe*` twin in one constant. Only one side starts epoch hops; both hopping at once is not covered. The Lean invariant is unbounded.
 - **Verus scope.** `kernel.rs` only. The HMAC/hash glue in `spiral.rs`, `voxel.rs`, `hybrid.rs` and all
   of `mesh.rs` are modelled in Lean and TLA+, not verified as Rust. hax was not used.
 - **Zero oracle.** Noninterference covers the returned value and state. Timing is a measurement on

@@ -11,6 +11,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
   Senders,          \* subset of {"a","b"} allowed to send
+  Hoppers,          (* subset of {"a","b"} allowed to start an epoch hop *)
   MaxSeq, MaxEpoch, MaxSends,
   Guard,            \* TRUE: receive refuses while a transition is pending (the fix)
   GuardHop,         \* TRUE: the RX epoch hop refuses as well (the fix)
@@ -22,6 +23,11 @@ vars == <<st, net, sends>>
 P == {"a", "b"}
 Other(p) == IF p = "a" THEN "b" ELSE "a"
 None == [tag |-> "none"]
+
+(* Chain entries: message ids are below 100; a hop started by p is HopId(p, e), because each side
+   uses its own fresh ephemeral key. *)
+HopId(p, e) == (IF p = "a" THEN 100 ELSE 200) + e
+Msgs(c) == SelectSeq(c, LAMBDA x : x < 100)
 
 Init ==
   /\ st = [p \in P |-> [seq |-> 0, epoch |-> 0, chain |-> <<>>, pend |-> None]]
@@ -66,9 +72,9 @@ Rollback(p) ==
   /\ UNCHANGED sends
 
 HopTx(p) ==
-  /\ p \in Senders /\ st[p].epoch < MaxEpoch /\ st[p].pend = None
+  /\ p \in Hoppers /\ st[p].epoch < MaxEpoch /\ st[p].pend = None
   /\ LET e == st[p].epoch + 1 IN
-       /\ st' = [st EXCEPT ![p].epoch = e, ![p].chain = Append(@, 100 + e)]
+       /\ st' = [st EXCEPT ![p].epoch = e, ![p].chain = Append(@, HopId(p, e))]
        /\ net' = net \cup {[tag |-> "hop", from |-> p, epoch |-> e]}
   /\ UNCHANGED sends
 
@@ -76,7 +82,7 @@ HopRx(p) ==
   \E m \in net :
     /\ m.tag = "hop" /\ m.from = Other(p) /\ m.epoch = st[p].epoch + 1
     /\ GuardHop => st[p].pend = None
-    /\ st' = [st EXCEPT ![p].epoch = m.epoch, ![p].chain = Append(@, 100 + m.epoch)]
+    /\ st' = [st EXCEPT ![p].epoch = m.epoch, ![p].chain = Append(@, HopId(m.from, m.epoch))]
     /\ UNCHANGED <<net, sends>>
 
 Next == \E p \in P : BeginSend(p) \/ Receive(p) \/ CommitAck(p) \/ Rollback(p)
@@ -102,12 +108,13 @@ NoReplay == \A p \in P : \A i, j \in 1..Len(st[p].chain) :
 KeyAgreement ==
   (st["a"].seq = st["b"].seq /\ st["a"].epoch = st["b"].epoch) => st["a"].chain = st["b"].chain
 
-(* a peer is at most one message behind, and then it still holds the matching pending *)
+(* a peer is at most one message behind, and then it still holds the matching pending; hops may
+   have been added to the chain since *)
 NoDesync == \A p \in P : LET q == Other(p) IN
   st[p].seq > st[q].seq =>
     /\ st[p].seq = st[q].seq + 1
     /\ st[q].pend # None
-    /\ st[p].chain[Len(st[p].chain)] = st[q].pend.id
+    /\ Msgs(st[p].chain)[Len(Msgs(st[p].chain))] = st[q].pend.id
 
 Monotone == [][\A p \in P : st'[p].seq \in {st[p].seq, st[p].seq + 1}
                          /\ st'[p].epoch >= st[p].epoch]_vars
